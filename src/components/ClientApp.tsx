@@ -103,7 +103,12 @@ export default function ClientApp({ initialBlogs: _initialBlogs }: { initialBlog
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const confirmDocumentRemoval = () => window.confirm(
+    'Remove this document? The current chat will no longer have access to its content, and the document conversation will be cleared.'
+  );
+
   const removeCurrentDocument = async () => {
+    if ((file || uploadedDocument) && !confirmDocumentRemoval()) return;
     const document = uploadedDocument;
     cancelActiveRequest();
     setMessages([]);
@@ -123,6 +128,7 @@ export default function ClientApp({ initialBlogs: _initialBlogs }: { initialBlog
   };
 
   const handleFileChange = async (nextFile: File | null) => {
+    if (!nextFile && (file || uploadedDocument) && !confirmDocumentRemoval()) return;
     const previousDocument = uploadedDocument;
     cancelActiveRequest();
     setFile(nextFile);
