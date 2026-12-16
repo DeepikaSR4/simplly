@@ -10,11 +10,13 @@
   },
   "dependencies": {
     "@ai-sdk/groq": "^3.0.35",
+    "@types/pdf-parse": "^1.1.5",
     "ai": "^6.0.161",
     "lucide-react": "^1.8.0",
-    "next": "16.2.3",
-    "react": "19.2.4",
-    "react-dom": "19.2.4",
+    "next": "^16.2.3",
+    "pdf-parse": "^1.1.1",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -22,8 +24,11 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "dotenv": "^18.0.10",
     "eslint": "^9",
     "eslint-config-next": "16.2.3",
+    "pdfjs-dist": "^5.7.284",
+    "pdfmake": "^0.2.10",
     "tailwindcss": "^4",
     "typescript": "^5"
   }

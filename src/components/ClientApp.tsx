@@ -1,335 +1,392 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { InputForm, ExplainOutput, LoadingState } from "@/components/SimpllyUI";
-import { AlertCircle, ChevronRight } from "lucide-react";
+import { useRef, useState } from "react";
+import { InputForm, ExplainOutput, RAGOutput } from "@/components/SimpllyUI";
+import { AlertCircle, Coffee } from "lucide-react";
 
 export type BlogEntry = {
-    id: string;
-    title: string;
-    description: string;
-    category: string;
-    readTime: string;
-    body: string;
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  readTime: string;
+  body: string;
 };
 
-type PageType = "home" | "about" | "blog" | "article" | "privacy" | "terms";
+type Citation = {
+  id: string;
+  filename: string;
+  pageNumber: number;
+  snippet: string;
+};
 
-export default function ClientApp({ initialBlogs }: { initialBlogs: BlogEntry[] }) {
-  const [activePage, setActivePage] = useState<PageType>("home");
-  const [activeArticleId, setActiveArticleId] = useState<string | null>(null);
+export type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations?: Citation[];
+  hasSufficientEvidence?: boolean;
+};
 
+type UploadedDocument = {
+  file: File;
+  filename: string;
+  documentId: string;
+  documentToken: string;
+  vectorIds: string[];
+  ready: boolean;
+};
+
+type HistoryMessage = { role: "user" | "assistant"; content: string };
+type RetryRequest = { question: string; history: HistoryMessage[] };
+
+const READINESS_ATTEMPTS = 30;
+const READINESS_INTERVAL_MS = 3000;
+
+function messageId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function wait(milliseconds: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const timeout = window.setTimeout(resolve, milliseconds);
+    signal.addEventListener('abort', () => {
+      window.clearTimeout(timeout);
+      reject(new DOMException('Request cancelled', 'AbortError'));
+    }, { once: true });
+  });
+}
+
+export default function ClientApp({ initialBlogs: _initialBlogs }: { initialBlogs: BlogEntry[] }) {
+  void _initialBlogs;
   const [topic, setTopic] = useState("");
   const [level, setLevel] = useState<"eli5" | "beginner" | "detailed">("eli5");
-  const [data, setData] = useState<{explanation: string, example: string, analogy: string} | null>(null);
+  const [data, setData] = useState<{ explanation: string; example: string; analogy: string } | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [uploadedDocument, setUploadedDocument] = useState<UploadedDocument | null>(null);
+  const [loadingMessage, setLoadingMessage] = useState("Simplifying...");
+  const [showDocumentUpload, setShowDocumentUpload] = useState(false);
+  const [retryRequest, setRetryRequest] = useState<RetryRequest | null>(null);
+  const requestController = useRef<AbortController | null>(null);
+  const sessionId = useRef(0);
 
-  const navigate = (page: PageType, articleId: string | null = null) => {
-     if (articleId) setActiveArticleId(articleId);
-     setActivePage(page);
-     window.scrollTo({ top: 0, behavior: 'smooth' });
+  const cancelActiveRequest = () => {
+    sessionId.current += 1;
+    requestController.current?.abort();
+    requestController.current = null;
+    setLoading(false);
   };
 
-  // Attach dynamic event listeners to any raw HTML spanning elements that might use data-navigate="home"
-  useEffect(() => {
-    if (activePage === 'article') {
-       const links = document.querySelectorAll('[data-navigate]');
-       const handler = (e: any) => {
-          const targetStr = e.currentTarget.getAttribute('data-navigate');
-          if (targetStr) navigate(targetStr as PageType);
-       };
-       links.forEach(l => l.addEventListener('click', handler));
-       return () => links.forEach(l => l.removeEventListener('click', handler));
-    }
-  }, [activePage, activeArticleId]);
+  const cleanupDocument = async (document: UploadedDocument) => {
+    const response = await fetch('/api/documents', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        documentId: document.documentId,
+        documentToken: document.documentToken,
+        vectorIds: document.vectorIds
+      })
+    });
+    if (!response.ok) throw new Error('Remote document cleanup could not be confirmed');
+  };
 
-  const handleExplain = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (topic.trim().length < 3) return;
-    
+  const clearChat = () => {
+    cancelActiveRequest();
+    setMessages([]);
+    setRetryRequest(null);
+    setTopic("");
+    setError(null);
+    setData(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const removeCurrentDocument = async () => {
+    const document = uploadedDocument;
+    cancelActiveRequest();
+    setMessages([]);
+    setRetryRequest(null);
+    setTopic("");
+    setFile(null);
+    setUploadedDocument(null);
+    setShowDocumentUpload(false);
+    setError(null);
+    if (document) {
+      try {
+        await cleanupDocument(document);
+      } catch (cleanupError) {
+        setError(cleanupError instanceof Error ? cleanupError.message : 'Remote document cleanup failed');
+      }
+    }
+  };
+
+  const handleFileChange = async (nextFile: File | null) => {
+    const previousDocument = uploadedDocument;
+    cancelActiveRequest();
+    setFile(nextFile);
+    setUploadedDocument(null);
+    setMessages([]);
+    setRetryRequest(null);
+    setData(null);
+    setError(null);
+
+    if (previousDocument) {
+      try {
+        await cleanupDocument(previousDocument);
+      } catch (cleanupError) {
+        setError(cleanupError instanceof Error ? cleanupError.message : 'Remote document cleanup failed');
+      }
+    }
+  };
+
+  const submitDocumentQuestion = async (
+    question: string,
+    history: HistoryMessage[],
+    appendUserMessage: boolean
+  ) => {
+    const activeSession = sessionId.current;
+    const controller = new AbortController();
+    requestController.current?.abort();
+    requestController.current = controller;
     setLoading(true);
     setError(null);
     setData(null);
+    setRetryRequest(null);
+
+    if (appendUserMessage) {
+      setMessages((current) => [...current, { id: messageId(), role: 'user', content: question }]);
+      setTopic("");
+    }
 
     try {
-      const res = await fetch('/api/explain', {
+      let currentDocument = uploadedDocument?.file === file ? uploadedDocument : null;
+      if (!currentDocument) {
+        if (!file) throw new Error('Choose a PDF before asking a document question');
+        setLoadingMessage('Uploading document...');
+        const uploadFormData = new FormData();
+        uploadFormData.append('file', file);
+        const uploadResponse = await fetch('/api/documents', {
+          method: 'POST',
+          body: uploadFormData,
+          signal: controller.signal
+        });
+        if (!uploadResponse.ok) {
+          const uploadError = await uploadResponse.json();
+          throw new Error(uploadError.error?.message || 'Failed to upload document');
+        }
+        const uploadResult = await uploadResponse.json();
+        if (sessionId.current !== activeSession) return;
+        currentDocument = {
+          file,
+          filename: uploadResult.data.filename,
+          documentId: uploadResult.data.documentId,
+          documentToken: uploadResult.data.documentToken,
+          vectorIds: uploadResult.data.vectorIds,
+          ready: uploadResult.data.status === 'ready'
+        };
+        setUploadedDocument(currentDocument);
+      }
+
+      if (!currentDocument.ready) {
+        setLoadingMessage('Indexing document...');
+        for (let attempt = 0; attempt < READINESS_ATTEMPTS; attempt++) {
+          if (attempt > 0) await wait(READINESS_INTERVAL_MS, controller.signal);
+          const statusResponse = await fetch('/api/documents/status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              documentId: currentDocument.documentId,
+              documentToken: currentDocument.documentToken,
+              vectorIds: currentDocument.vectorIds
+            }),
+            signal: controller.signal
+          });
+          if (!statusResponse.ok) {
+            if (statusResponse.status >= 500 && attempt < READINESS_ATTEMPTS - 1) continue;
+            const statusError = await statusResponse.json();
+            throw new Error(statusError.error?.message || 'Failed to check document indexing');
+          }
+          const statusResult = await statusResponse.json();
+          if (statusResult.data.status === 'ready') {
+            currentDocument = { ...currentDocument, ready: true };
+            if (sessionId.current !== activeSession) return;
+            setUploadedDocument(currentDocument);
+            break;
+          }
+        }
+        if (!currentDocument.ready) {
+          throw new Error('Document indexing is taking longer than expected. Try again to continue checking without re-uploading.');
+        }
+      }
+
+      setLoadingMessage('Answering from document...');
+      const ragResponse = await fetch('/api/rag', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic: topic.trim(), level })
+        body: JSON.stringify({
+          question,
+          documentId: currentDocument.documentId,
+          documentToken: currentDocument.documentToken,
+          level,
+          conversationHistory: history.slice(-8)
+        }),
+        signal: controller.signal
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message || "Failed to fetch");
-      setData(json.data);
-    } catch (err: any) {
-      setError(err.message);
+      if (!ragResponse.ok) {
+        const ragError = await ragResponse.json();
+        throw new Error(ragError.error?.message || 'Failed to query document');
+      }
+      const result = await ragResponse.json();
+      if (sessionId.current !== activeSession) return;
+      setMessages((current) => [...current, {
+        id: messageId(),
+        role: 'assistant',
+        content: result.data.answer,
+        citations: result.data.citations,
+        hasSufficientEvidence: result.data.hasSufficientEvidence
+      }]);
+    } catch (requestError) {
+      if (requestError instanceof DOMException && requestError.name === 'AbortError') return;
+      if (sessionId.current !== activeSession) return;
+      setRetryRequest({ question, history });
+      setError(requestError instanceof Error ? requestError.message : 'Unexpected error');
     } finally {
-      setLoading(false);
-      setTimeout(() => {
-        document.getElementById('outputSection')?.scrollIntoView({ behavior: 'smooth' });
-      }, 100);
+      if (sessionId.current === activeSession) {
+        setLoading(false);
+        requestController.current = null;
+      }
     }
   };
 
-  const activeBlog = initialBlogs.find(b => b.id === activeArticleId);
+  const handleExplain = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    const question = topic.trim();
+    if (question.length < 3) return;
 
-  const resetAll = () => {
-    setTopic("");
+    if (file || uploadedDocument) {
+      const history = messages.map(({ role, content }) => ({ role, content })).slice(-8);
+      await submitDocumentQuestion(question, history, true);
+      return;
+    }
+
+    const activeSession = sessionId.current;
+    const controller = new AbortController();
+    requestController.current?.abort();
+    requestController.current = controller;
+    setLoading(true);
+    setLoadingMessage('Simplifying...');
+    setError(null);
     setData(null);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    try {
+      const response = await fetch('/api/explain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: question, level }),
+        signal: controller.signal
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error?.message || 'Failed to fetch');
+      if (sessionId.current !== activeSession) return;
+      setData(result.data);
+    } catch (requestError) {
+      if (requestError instanceof DOMException && requestError.name === 'AbortError') return;
+      if (sessionId.current !== activeSession) return;
+      setError(requestError instanceof Error ? requestError.message : 'Unexpected error');
+    } finally {
+      if (sessionId.current === activeSession) {
+        setLoading(false);
+        requestController.current = null;
+      }
+    }
   };
 
-  const Nav = () => (
-    <nav className="fixed top-0 left-0 right-0 z-50 px-6 md:px-8 py-5 flex justify-between items-center bg-gradient-to-b from-bg-primary to-transparent backdrop-blur-md">
-      <span onClick={() => navigate('home')} className="font-crimson text-[1.5rem] font-semibold text-text-primary tracking-tight transition-opacity hover:opacity-80 cursor-pointer">
-        Simplly
-      </span>
-      <div className="flex gap-4 sm:gap-8 items-center">
-        <span onClick={() => navigate('about')} className="text-sm text-text-secondary hover:text-text-primary transition-colors cursor-pointer">About</span>
-        <span onClick={() => navigate('blog')} className="text-sm text-text-secondary hover:text-text-primary transition-colors cursor-pointer">Blog</span>
-      </div>
-    </nav>
+  const retryFailedRequest = async () => {
+    if (!retryRequest) return;
+    await submitDocumentQuestion(retryRequest.question, retryRequest.history, false);
+  };
+
+  const resetExplanation = () => {
+    setTopic("");
+    setData(null);
+    setError(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const inputForm = (
+    <InputForm
+      topic={topic}
+      setTopic={setTopic}
+      level={level}
+      setLevel={setLevel}
+      onSubmit={handleExplain}
+      loading={loading}
+      loadingMessage={loadingMessage}
+      file={file}
+      onFileChange={handleFileChange}
+      showDocumentUpload={showDocumentUpload}
+      setShowDocumentUpload={setShowDocumentUpload}
+    />
   );
 
-  const FooterComp = () => (
-    <footer className="w-full py-10 px-6 text-center border-t border-border mt-auto">
-       <a href="https://buymeacoffee.com/deepikasr" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-text-secondary transition-colors hover:text-accent mb-6 cursor-pointer no-underline">
-         Support Simplly ☕
-       </a>
-       <div className="flex flex-wrap justify-center gap-4 sm:gap-6 mb-5">
-         <span onClick={() => navigate('about')} className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer">About</span>
-         <span onClick={() => navigate('blog')} className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer">Blog</span>
-         <span onClick={() => navigate('privacy')} className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer">Privacy</span>
-         <span onClick={() => navigate('terms')} className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer">Terms</span>
-       </div>
-       <p className="text-xs text-text-muted">© 2026 Simplly. Created with curiosity by Deepika</p>
-    </footer>
-  );
+  return (
+    <div className="min-h-screen flex flex-col">
+      <nav className="relative z-50 px-6 md:px-8 py-5 flex items-center justify-between bg-bg-primary border-b border-border/50">
+        <span onClick={clearChat} className="font-crimson text-[1.5rem] font-semibold text-text-primary tracking-tight transition-opacity hover:opacity-80 cursor-pointer">Simplly</span>
+        <a
+          href="https://buymeacoffee.com/deepikasr"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-2 rounded-full border border-border bg-white px-3 py-2 text-xs font-medium text-text-secondary no-underline transition-colors hover:border-accent/30 hover:text-accent"
+        >
+          <Coffee size={14} />
+          <span className="hidden sm:inline">Support Simplly</span>
+          <span className="sm:hidden">Support</span>
+        </a>
+      </nav>
 
-  const renderHome = () => (
-    <div className={`page ${activePage === 'home' ? 'block' : 'hidden'} min-h-screen flex flex-col`}>
-      <main className="w-full max-w-[720px] mx-auto px-6 pt-[8rem] pb-12 flex-1 flex flex-col">
-        <section className={`flex flex-col items-center text-center transition-all duration-700 ease-[cubic-bezier(0.4,0,0.2,1)] ${data || loading ? 'justify-start py-4' : 'justify-center py-12 flex-1'}`}>
-          <h1 className="font-crimson text-[clamp(2.25rem,5vw,3.25rem)] font-medium leading-[1.1] mb-4 text-text-primary tracking-[-0.02em] animate-fadeIn">
-            Understand anything. <em className="italic text-accent not-italic font-normal">Clearly.</em>
-          </h1>
-          <p className="text-base text-text-secondary max-w-[400px] mx-auto mb-10 font-light leading-[1.6] animate-fadeIn" style={{ animationDelay: '0.1s', opacity: 0, animationFillMode: 'forwards' }}>
-            Complex ideas, explained simply. Type any topic and choose how deep you want to go.
-          </p>
+      <main className="w-full max-w-[720px] mx-auto px-6 pt-12 pb-12 flex-1 flex flex-col">
+        {messages.length === 0 && !data && (
+          <section className="flex flex-col items-center text-center py-8 sm:py-12 flex-1">
+            <h1 className="font-crimson text-[clamp(2.25rem,5vw,3.25rem)] font-medium leading-[1.1] mb-4 text-text-primary tracking-[-0.02em]">Understand anything. <em className="italic text-accent not-italic font-normal">Clearly.</em></h1>
+            <p className="text-base text-text-secondary max-w-[400px] mx-auto mb-10 font-light leading-[1.6]">Complex ideas, explained simply. Type any topic and choose how deep you want to go.</p>
+            <div className="w-full">{inputForm}</div>
+          </section>
+        )}
 
-          <div className="w-full animate-fadeIn" style={{ animationDelay: '0.2s', opacity: 0, animationFillMode: 'forwards' }}>
-            <InputForm 
-              topic={topic}
-              setTopic={setTopic}
-              level={level}
-              setLevel={setLevel}
-              onSubmit={handleExplain}
-              loading={loading}
+        {messages.length > 0 && (
+          <div id="chatSection" className="scroll-mt-24">
+            <RAGOutput
+              messages={messages}
+              filename={uploadedDocument?.filename || file?.name || 'Uploaded document'}
+              onClearChat={clearChat}
+              onRemoveDocument={removeCurrentDocument}
             />
+            <div className="sticky bottom-0 bg-gradient-to-t from-bg-primary via-bg-primary to-transparent pt-8 pb-3">{inputForm}</div>
           </div>
-        </section>
-
-        {loading && <div className="mt-8"><LoadingState /></div>}
+        )}
 
         {error && !loading && (
-          <div className="w-full max-w-[600px] mx-auto p-6 mt-8 bg-red-500/5 border border-red-500/20 text-red-600 rounded-2xl flex flex-col items-center justify-center text-center gap-3">
-            <AlertCircle size={32} />
-            <h3 className="font-crimson font-medium text-xl">Oops! Something went wrong.</h3>
+          <div className="w-full max-w-[600px] mx-auto p-5 mt-6 bg-red-500/5 border border-red-500/20 text-red-600 rounded-2xl flex flex-col items-center text-center gap-3">
+            <AlertCircle size={28} />
             <p className="text-sm font-sans">{error}</p>
-            <button 
-               onClick={() => handleExplain()}
-               className="mt-4 px-5 py-2.5 bg-red-500 font-medium text-white rounded-lg hover:bg-red-600 outline-none transition-colors border-none"
-            >
-               Try Again
-            </button>
+            {retryRequest && (
+              <button onClick={retryFailedRequest} className="px-5 py-2.5 bg-red-500 font-medium text-white rounded-lg hover:bg-red-600 border-none">Try Again</button>
+            )}
           </div>
         )}
 
         {data && !loading && (
-          <div id="outputSection" className="mt-4 pt-4">
-            <ExplainOutput 
-               topic={topic}
-               explanation={data.explanation}
-               example={data.example}
-               analogy={data.analogy}
-               onReset={resetAll}
-            />
+          <div className="mt-4 pt-4 scroll-mt-24">
+            <ExplainOutput topic={topic} explanation={data.explanation} example={data.example} analogy={data.analogy} onReset={resetExplanation} />
           </div>
         )}
-
-        {(!data && !loading) && (
-          <section className="py-20 border-t border-border mt-12 w-full animate-fadeIn" style={{ animationDelay: '0.3s', opacity: 0, animationFillMode: 'forwards' }}>
-              <div className="text-center mb-10">
-                  <h2 className="font-crimson text-[1.75rem] font-medium mb-2">Clarity, refined</h2>
-                  <p className="text-text-secondary text-base">Tools designed for deep understanding</p>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  <div className="p-7 rounded-xl bg-white border border-border transition-all duration-300 hover:-translate-y-[2px] hover:shadow-soft">
-                      <h3 className="font-crimson text-lg font-medium mb-2">Adaptive Depth</h3>
-                      <p className="text-[14px] text-text-secondary leading-[1.6]">From quick summaries to deep dives. Choose your level and we adjust automatically.</p>
-                  </div>
-                  <div className="p-7 rounded-xl bg-white border border-border transition-all duration-300 hover:-translate-y-[2px] hover:shadow-soft">
-                      <h3 className="font-crimson text-lg font-medium mb-2">Structured Thinking</h3>
-                      <p className="text-[14px] text-text-secondary leading-[1.6]">Every explanation follows a clear framework: concept, example, analogy.</p>
-                  </div>
-                  <div className="p-7 rounded-xl bg-white border border-border transition-all duration-300 hover:-translate-y-[2px] hover:shadow-soft">
-                      <h3 className="font-crimson text-lg font-medium mb-2">Save & Revisit</h3>
-                      <p className="text-[14px] text-text-secondary leading-[1.6]">Build your personal library of simplified concepts.</p>
-                  </div>
-              </div>
-          </section>
-        )}
       </main>
-      <FooterComp />
+
+      <footer className="w-full py-10 px-6 text-center border-t border-border mt-auto">
+        <p className="text-xs text-text-muted">© 2026 Simplly. Created with curiosity by Deepika</p>
+      </footer>
     </div>
-  );
-
-  const renderBlog = () => (
-    <div className={`page ${activePage === 'blog' ? 'block' : 'hidden'} min-h-screen flex flex-col`}>
-      <main className="w-full max-w-[720px] mx-auto px-6 pt-[7rem] pb-20 flex-1 animate-fadeIn">
-          <header className="text-center mb-12">
-              <h1 className="font-crimson text-[clamp(2.5rem,5vw,3.5rem)] font-medium mb-3 tracking-[-0.02em]">The Journal</h1>
-              <p className="font-crimson text-lg text-text-secondary italic">Thoughts on clarity, learning, and understanding</p>
-          </header>
-
-          <div className="flex flex-col">
-              {initialBlogs.map((blog, idx) => (
-                  <div key={blog.id} onClick={() => navigate('article', blog.id)} className={`block cursor-pointer py-8 border-b border-border transition-all duration-300 hover:pl-3 group ${idx === 0 ? 'pt-0' : ''}`}>
-                      <h2 className="font-crimson text-2xl font-medium mb-2 tracking-[-0.01em] transition-colors group-hover:text-accent">{blog.title}</h2>
-                      <p className="text-[15px] text-text-secondary leading-[1.6] mb-3">{blog.description}</p>
-                      <div className="text-[13px] text-text-muted flex gap-3">{blog.readTime} &bull; {blog.category}</div>
-                  </div>
-              ))}
-          </div>
-      </main>
-      <FooterComp />
-    </div>
-  );
-
-  const renderArticle = () => {
-    if (!activeBlog) return null;
-
-    // React's dangerouslySetInnerHTML combined with global CSS or tailwind mappings allows HTML parsing
-    // However, since MD files use className instead of class in our examples, React will absorb it natively 
-    // if using dangerouslySetInnerHTML, it allows standard HTML `class`. We provided `className` string replacements in the parser.
-    return (
-      <div className={`page ${activePage === 'article' ? 'block' : 'hidden'} min-h-screen flex flex-col`}>
-        <main className="w-full max-w-[680px] mx-auto px-6 pt-[7rem] pb-12 flex-1 animate-fadeIn">
-            <article>
-                <header className="text-center mb-10">
-                    <div className="text-[13px] text-text-muted mb-4 uppercase tracking-[0.1em]">{activeBlog.category} &bull; {activeBlog.readTime}</div>
-                    <h1 className="font-crimson text-[clamp(1.75rem,4vw,2.5rem)] font-medium leading-[1.2] mb-4 tracking-[-0.02em]">{activeBlog.title}</h1>
-                    <p className="font-crimson text-xl text-text-secondary italic leading-[1.5]">{activeBlog.description}</p>
-                </header>
-
-                <div 
-                   className="font-crimson text-lg leading-[1.75] text-text-primary"
-                   dangerouslySetInnerHTML={{ __html: activeBlog.body }}
-                />
-
-                <footer className="mt-12 pt-6 border-t border-border flex justify-between items-center">
-                    <div className="font-sans text-sm text-text-secondary">Written by <strong className="text-text-primary font-medium">The Simplly Team</strong></div>
-                    <a href="https://buymeacoffee.com/deepikasr" target="_blank" rel="noopener noreferrer" className="text-sm text-text-secondary flex items-center gap-2 hover:text-accent transition-colors cursor-pointer no-underline">Support ☕</a>
-                </footer>
-            </article>
-        </main>
-        <FooterComp />
-      </div>
-    );
-  };
-
-  const renderAbout = () => (
-    <div className={`page ${activePage === 'about' ? 'block' : 'hidden'} min-h-screen flex flex-col`}>
-      <main className="w-full max-w-[680px] mx-auto px-6 pt-[7rem] pb-20 flex-1 animate-fadeIn">
-          <header className="text-center mb-12">
-              <h1 className="font-crimson text-[clamp(2.25rem,5vw,3rem)] font-medium mb-4 tracking-[-0.02em] leading-tight">Find clarity in complexity</h1>
-              <p className="font-crimson text-xl text-text-secondary italic leading-[1.5]">Simplly exists because understanding should not be a privilege. It is a right for the curious.</p>
-          </header>
-
-          <div className="mb-10">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.15em] text-accent mb-3">Why We Exist</div>
-              <p className="font-crimson text-lg leading-[1.75] text-text-primary">We live in an age of information abundance and comprehension scarcity. Never before have we had access to so much knowledge, yet never before have we felt so overwhelmed by it.</p>
-          </div>
-
-          <div className="mb-10">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.15em] text-accent mb-3">The Problem</div>
-              <p className="font-crimson text-lg leading-[1.75] text-text-primary">Complexity is often used as a shield. Jargon creates artificial barriers. We accept that certain subjects are "hard" before we even try.</p>
-          </div>
-
-          <div className="py-8 my-8 border-y border-border text-center">
-              <p className="font-crimson text-[1.375rem] italic text-text-secondary leading-[1.4] m-0">"Simplicity is the ultimate sophistication."</p>
-          </div>
-
-          <div className="mb-10">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.15em] text-accent mb-3">Our Approach</div>
-              <p className="font-crimson text-lg leading-[1.75] text-text-primary">Every explanation follows a proven framework: concept, example, analogy. This is not dumbing down. It is building up.</p>
-          </div>
-
-          <div className="text-center py-8 mt-4">
-              <span onClick={() => navigate('home')} className="inline-flex cursor-pointer items-center gap-2.5 bg-text-primary text-white px-7 py-3.5 rounded-lg text-sm font-medium transition-all hover:bg-accent hover:-translate-y-px">
-                  Start exploring <ChevronRight size={16} />
-              </span>
-          </div>
-      </main>
-      <FooterComp />
-    </div>
-  );
-
-  const renderPrivacy = () => (
-    <div className={`page ${activePage === 'privacy' ? 'block' : 'hidden'} min-h-screen flex flex-col`}>
-      <main className="w-full max-w-[680px] mx-auto px-6 pt-[7rem] pb-20 flex-1 animate-fadeIn">
-          <header className="text-center mb-12">
-              <h1 className="font-crimson text-[clamp(2.25rem,5vw,3rem)] font-medium mb-4 tracking-[-0.02em] leading-tight">Privacy Policy</h1>
-              <div className="text-[13px] text-text-muted mb-4 uppercase tracking-[0.1em]">Last Updated: April 2026</div>
-          </header>
-          <div className="font-crimson text-lg leading-[1.75] text-text-primary">
-              <p className="mb-6">At Simplly, your privacy is structurally guaranteed.</p>
-              
-              <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.15em] text-accent mt-8 mb-3">Stateless Architecture</h3>
-              <p className="mb-6">Simplly is built as a stateless application. We do not use cookies, user accounts, or databases. We do not store your search queries, IP address, browsing behavior, or the generated explanations.</p>
-              
-              <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.15em] text-accent mt-8 mb-3">Third-Party Processing</h3>
-              <p className="mb-6">The topics you submit are transiently sent to Groq AI (our large language model provider) to generate the explanation. Groq AI does not use your data to train their models under our API agreement. We instantly discard the data once the result is rendered on your screen.</p>
-              
-              <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.15em] text-accent mt-8 mb-3">Contact</h3>
-              <p className="mb-6">If you have any questions regarding how your data is processed, feel free to reach out through our support links.</p>
-          </div>
-      </main>
-      <FooterComp />
-    </div>
-  );
-
-  const renderTerms = () => (
-    <div className={`page ${activePage === 'terms' ? 'block' : 'hidden'} min-h-screen flex flex-col`}>
-      <main className="w-full max-w-[680px] mx-auto px-6 pt-[7rem] pb-20 flex-1 animate-fadeIn">
-          <header className="text-center mb-12">
-              <h1 className="font-crimson text-[clamp(2.25rem,5vw,3rem)] font-medium mb-4 tracking-[-0.02em] leading-tight">Terms of Service</h1>
-              <div className="text-[13px] text-text-muted mb-4 uppercase tracking-[0.1em]">Last Updated: April 2026</div>
-          </header>
-          <div className="font-crimson text-lg leading-[1.75] text-text-primary">
-              <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.15em] text-accent mt-8 mb-3">Educational Purpose</h3>
-              <p className="mb-6">Simplly is an AI-powered educational framework designed to break down and simplify complex concepts. The platform is provided "as is", completely free of charge, for educational and personal use.</p>
-              
-              <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.15em] text-accent mt-8 mb-3">No Guarantees of Accuracy</h3>
-              <p className="mb-6">While our AI models strive for accuracy, they can occasionally hallucinate or output inaccurate facts. We do not provide any guarantees, representations, or warranties regarding the absolute correctness of the generated explanations. Simplly should not be used in critical scenarios (like medical or legal advice) without verifying facts.</p>
-              
-              <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.15em] text-accent mt-8 mb-3">Usage Policy</h3>
-              <p className="mb-6">By using Simplly, you agree not to submit abusive, illegal, or harmful queries to our systems. Doing so violates our terms and undermines the service for everyone else.</p>
-          </div>
-      </main>
-      <FooterComp />
-    </div>
-  );
-
-  return (
-    <>
-       <Nav />
-       {renderHome()}
-       {renderAbout()}
-       {renderBlog()}
-       {renderArticle()}
-       {renderPrivacy()}
-       {renderTerms()}
-    </>
   );
 }

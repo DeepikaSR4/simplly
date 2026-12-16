@@ -1,6 +1,153 @@
-import React, { useState, useEffect } from 'react';
-import { RefreshCw } from 'lucide-react';
+import React, { useState } from 'react';
+import { Check, Copy, FileText, Paperclip, RefreshCw, ThumbsDown, ThumbsUp, Trash2 } from 'lucide-react';
 
+// RAGOutput defined first for proper TypeScript compilation
+type RAGMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations?: Array<{ id: string; filename: string; pageNumber: number; snippet: string }>;
+  hasSufficientEvidence?: boolean;
+};
+
+function renderInlineFormatting(text: string) {
+  return text.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
+    part.startsWith('**') && part.endsWith('**')
+      ? <strong key={index} className="font-semibold">{part.slice(2, -2)}</strong>
+      : part
+  );
+}
+
+function FormattedAnswer({ content }: { content: string }) {
+  const lines = content
+    .replace(/\\\n/g, '\n')
+    .replace(/\s+(?=\d+\.\s+)/g, '\n')
+    .replace(/\s+(?=[-*]\s+)/g, '\n')
+    .split(/\n+/)
+    .map((line) => line.trim().replace(/\\$/, ''))
+    .filter(Boolean);
+  const blocks: React.ReactNode[] = [];
+  let index = 0;
+
+  while (index < lines.length) {
+    if (/^\d+\.\s+/.test(lines[index])) {
+      const items: string[] = [];
+      while (index < lines.length && /^\d+\.\s+/.test(lines[index])) {
+        items.push(lines[index].replace(/^\d+\.\s+/, ''));
+        index += 1;
+      }
+      blocks.push(<ol key={`ol-${index}`} className="my-3 list-decimal space-y-2 pl-6">
+        {items.map((item, itemIndex) => <li key={itemIndex}>{renderInlineFormatting(item)}</li>)}
+      </ol>);
+      continue;
+    }
+
+    if (/^[-*]\s+/.test(lines[index])) {
+      const items: string[] = [];
+      while (index < lines.length && /^[-*]\s+/.test(lines[index])) {
+        items.push(lines[index].replace(/^[-*]\s+/, ''));
+        index += 1;
+      }
+      blocks.push(<ul key={`ul-${index}`} className="my-3 list-disc space-y-2 pl-6">
+        {items.map((item, itemIndex) => <li key={itemIndex}>{renderInlineFormatting(item)}</li>)}
+      </ul>);
+      continue;
+    }
+
+    blocks.push(<p key={`p-${index}`} className="my-2 first:mt-0 last:mb-0">{renderInlineFormatting(lines[index])}</p>);
+    index += 1;
+  }
+
+  return <>{blocks}</>;
+}
+
+export function RAGOutput({
+  messages,
+  filename,
+  onClearChat,
+  onRemoveDocument
+}: {
+  messages: RAGMessage[];
+  filename: string;
+  onClearChat: () => void;
+  onRemoveDocument: () => void | Promise<void>;
+}) {
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<Record<string, 'like' | 'dislike'>>({});
+
+  async function copyResponse(message: RAGMessage) {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopiedMessageId(message.id);
+      window.setTimeout(() => setCopiedMessageId((current) => current === message.id ? null : current), 1800);
+    } catch {
+      setCopiedMessageId(null);
+    }
+  }
+
+  function toggleFeedback(messageId: string, value: 'like' | 'dislike') {
+    setFeedback((current) => {
+      const next = { ...current };
+      if (next[messageId] === value) delete next[messageId];
+      else next[messageId] = value;
+      return next;
+    });
+  }
+
+  return (
+    <section className="w-full max-w-[680px] mx-auto pb-6 animate-fadeIn">
+      <header className="mb-8 flex flex-col gap-3 border-b border-border pb-5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <div className="text-[11px] font-semibold uppercase tracking-[0.15em] text-accent">Document conversation</div>
+          <div className="mt-1 flex items-center gap-2 text-sm text-text-secondary">
+            <FileText size={14} />
+            <span className="truncate">{filename}</span>
+          </div>
+        </div>
+        <div className="flex gap-4 text-xs">
+          <button onClick={onClearChat} className="text-text-secondary hover:text-accent">Clear chat</button>
+          <button onClick={() => void onRemoveDocument()} className="flex items-center gap-1 text-text-secondary hover:text-red-600">
+            <Trash2 size={13} /> Remove document
+          </button>
+        </div>
+      </header>
+
+      <div className="space-y-6">
+        {messages.map((message) => (
+          <article key={message.id} className={message.role === 'user' ? 'ml-auto max-w-[85%]' : 'mr-auto max-w-[95%]'}>
+            <div className={message.role === 'user'
+              ? 'rounded-2xl rounded-br-md bg-text-primary px-4 py-3 text-sm text-white'
+              : 'font-crimson text-lg leading-[1.8] text-text-primary'}>
+              {message.role === 'assistant' ? <FormattedAnswer content={message.content} /> : message.content}
+            </div>
+            {message.role === 'assistant' && message.citations && message.citations.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {message.citations.map((citation) => (
+                  <span key={citation.id} title={citation.snippet} className="rounded-full border border-border bg-bg-secondary px-3 py-1 text-xs text-accent">
+                    {citation.filename} · Page {citation.pageNumber}
+                  </span>
+                ))}
+              </div>
+            )}
+            {message.role === 'assistant' && (
+              <div className="mt-3 flex items-center gap-1 text-text-muted">
+                <button type="button" onClick={() => void copyResponse(message)} aria-label="Copy response" title="Copy response" className="rounded-md p-2 transition-colors hover:bg-bg-secondary hover:text-text-primary">
+                  {copiedMessageId === message.id ? <Check size={15} /> : <Copy size={15} />}
+                </button>
+                <button type="button" onClick={() => toggleFeedback(message.id, 'like')} aria-label="Like response" title="Like response" className={`rounded-md p-2 transition-colors hover:bg-bg-secondary hover:text-text-primary ${feedback[message.id] === 'like' ? 'text-accent' : ''}`}>
+                  <ThumbsUp size={15} fill={feedback[message.id] === 'like' ? 'currentColor' : 'none'} />
+                </button>
+                <button type="button" onClick={() => toggleFeedback(message.id, 'dislike')} aria-label="Dislike response" title="Dislike response" className={`rounded-md p-2 transition-colors hover:bg-bg-secondary hover:text-text-primary ${feedback[message.id] === 'dislike' ? 'text-red-500' : ''}`}>
+                  <ThumbsDown size={15} fill={feedback[message.id] === 'dislike' ? 'currentColor' : 'none'} />
+                </button>
+              </div>
+            )}
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
 export function InputForm({
   topic,
   setTopic,
@@ -8,6 +155,11 @@ export function InputForm({
   setLevel,
   onSubmit,
   loading,
+  loadingMessage,
+  file,
+  onFileChange,
+  showDocumentUpload,
+  setShowDocumentUpload
 }: {
   topic: string;
   setTopic: (s: string) => void;
@@ -15,11 +167,16 @@ export function InputForm({
   setLevel: (l: "eli5" | "beginner" | "detailed") => void;
   onSubmit: (e: React.FormEvent) => void;
   loading?: boolean;
+  loadingMessage?: string;
+  file?: File | null;
+  onFileChange?: (f: File | null) => void;
+  showDocumentUpload?: boolean;
+  setShowDocumentUpload?: (show: boolean) => void;
 }) {
   const [showHint, setShowHint] = useState(false);
 
   return (
-    <div className="w-full max-w-[580px] mx-auto relative px-4 sm:px-0">
+    <div className="w-full max-w-[680px] mx-auto relative">
       <form onSubmit={onSubmit} className="w-full relative">
         <div className="relative bg-white rounded-xl border border-border pt-4 sm:pt-5 pb-[0.625rem] sm:pb-3 px-4 sm:px-5 transition-all duration-200 focus-within:border-accent focus-within:shadow-[0_0_0_3px_#e0f2fe,0_10px_15px_-3px_rgba(0,0,0,0.05)]">
           <div className="relative h-14 flex items-center mt-1 text-center justify-center">
@@ -37,14 +194,62 @@ export function InputForm({
             />
             <label 
               htmlFor="topicInput" 
-              className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-base text-text-muted pointer-events-none transition-all duration-300 origin-top peer-focus:top-0 peer-focus:-translate-y-1 peer-focus:scale-[0.85] peer-focus:text-accent peer-not-placeholder-shown:top-0 peer-not-placeholder-shown:-translate-y-1 peer-not-placeholder-shown:scale-[0.85] peer-not-placeholder-shown:text-accent whitespace-nowrap"
+              className={`absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 whitespace-nowrap text-base pointer-events-none transition-all duration-300 origin-top ${loading ? 'text-accent' : 'text-text-muted peer-focus:top-0 peer-focus:-translate-y-1 peer-focus:scale-[0.85] peer-focus:text-accent peer-not-placeholder-shown:top-0 peer-not-placeholder-shown:-translate-y-1 peer-not-placeholder-shown:scale-[0.85] peer-not-placeholder-shown:text-accent'}`}
             >
-              What do you want to understand?
+              {loading && <span className="h-3.5 w-3.5 rounded-full border-2 border-accent/30 border-t-accent animate-spin" />}
+              {loading ? loadingMessage || 'Simplifying...' : 'What do you want to understand?'}
             </label>
+            {setShowDocumentUpload && (
+              <button
+                type="button"
+                onClick={() => setShowDocumentUpload(!showDocumentUpload)}
+                disabled={loading}
+                aria-label={showDocumentUpload ? "Hide document upload" : "Upload a document"}
+                title={showDocumentUpload ? "Hide document upload" : "Upload a document"}
+                className={`absolute right-0 top-1/2 z-10 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border-none transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  showDocumentUpload || file
+                    ? 'bg-accent-soft text-accent'
+                    : 'bg-transparent text-text-muted hover:bg-bg-secondary hover:text-text-primary'
+                }`}
+              >
+                <Paperclip size={17} />
+              </button>
+            )}
           </div>
 
-          <div className="flex flex-col sm:flex-row justify-between items-center mt-3 pt-3 border-t border-border gap-4 sm:gap-2">
-            <div className="flex gap-1 sm:gap-2">
+          <div className="flex flex-col mt-3 pt-3 border-t border-border gap-3">
+            {/* File upload for RAG */}
+            {showDocumentUpload && onFileChange && (
+              <div className="flex min-w-0 items-center gap-3 rounded-lg bg-bg-secondary px-3 py-2">
+                <label htmlFor="pdfUpload" className="shrink-0 cursor-pointer rounded-md bg-white px-3 py-2 text-xs font-medium text-text-primary shadow-sm hover:text-accent">
+                  Choose PDF
+                </label>
+                <input
+                  id="pdfUpload"
+                  type="file"
+                  accept="application/pdf"
+                  onChange={(e) => onFileChange(e.target.files?.[0] || null)}
+                  className="sr-only"
+                />
+                {file && (
+                  <span className="flex min-w-0 flex-1 items-center gap-2 text-xs text-accent">
+                    <span className="truncate">{file.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => onFileChange(null)}
+                      aria-label="Remove PDF"
+                      className="shrink-0 rounded-full p-1 text-text-muted hover:bg-white hover:text-text-primary"
+                    >
+                      �
+                    </button>
+                  </span>
+                )}
+                {!file && <span className="truncate text-xs text-text-muted">No PDF selected</span>}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap justify-center gap-1 sm:justify-start sm:gap-2">
               {(["eli5", "beginner", "detailed"] as const).map((l) => {
                 const active = level === l;
                 return (
@@ -65,7 +270,7 @@ export function InputForm({
               })}
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center justify-center gap-3 sm:justify-end">
               <button
                 type="button"
                 onClick={() => { setTopic(''); document.getElementById('topicInput')?.focus(); }}
@@ -91,6 +296,7 @@ export function InputForm({
                 )}
               </button>
             </div>
+            </div>
           </div>
         </div>
       </form>
@@ -101,10 +307,10 @@ export function InputForm({
   );
 }
 
-export function LoadingState() {
+export function LoadingState({ message = "Simplifying..." }: { message?: string }) {
   return (
     <div className="text-center py-12 animate-fadeIn">
-      <p className="font-crimson text-xl italic text-text-secondary mb-4">Simplifying...</p>
+      <p className="font-crimson text-xl italic text-text-secondary mb-4">{message}</p>
       <div className="inline-flex gap-2">
         <span className="w-1.5 h-1.5 rounded-full bg-accent animate-[bounce_1.4s_ease-in-out_infinite] [animation-delay:-0.32s]"></span>
         <span className="w-1.5 h-1.5 rounded-full bg-accent animate-[bounce_1.4s_ease-in-out_infinite] [animation-delay:-0.16s]"></span>
@@ -163,28 +369,7 @@ export function ExplainOutput({
           <RefreshCw size={14} className="hover:rotate-180 transition-transform duration-500" />
           Try another topic
         </button>
-        <a href="https://buymeacoffee.com/deepikasr" target="_blank" rel="noopener noreferrer" className="text-sm text-text-secondary flex items-center gap-2 hover:text-accent transition-colors cursor-pointer no-underline">
-          Support Simplly ☕
-        </a>
       </div>
     </section>
-  );
-}
-
-import Link from "next/link";
-export function Footer() {
-  return (
-    <footer className="w-full py-10 px-6 text-center border-t border-border mt-auto">
-       <a href="https://buymeacoffee.com/deepikasr" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-text-secondary transition-colors hover:text-accent mb-6 cursor-pointer no-underline">
-         Support Simplly ☕
-       </a>
-       <div className="flex justify-center gap-6 mb-5">
-         <Link href="/about" className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer">About</Link>
-         <Link href="/blog" className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer">Blog</Link>
-         <span className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer" onClick={() => alert('Coming soon')}>Privacy</span>
-         <span className="text-[13px] text-text-muted hover:text-text-primary transition-colors cursor-pointer" onClick={() => alert('Coming soon')}>Terms</span>
-       </div>
-       <p className="text-xs text-text-muted">© 2026 Simplly. Created with curiosity by Deepika</p>
-    </footer>
   );
 }

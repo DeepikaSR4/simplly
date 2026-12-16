@@ -1,0 +1,9 @@
+
+> simplly@0.1.0 start
+> next start --port 3011
+
+▲ Next.js 16.5.1
+- Local:         http://localhost:3011
+- Network:       http://192.168.5.15:3011
+✓ Ready in 723ms
+✓ Running next.config.ts took 344ms

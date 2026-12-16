@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { generateText } from 'ai';
 import { groq } from '@ai-sdk/groq';
 
-export const runtime = "edge";
+export const runtime = "nodejs";
 
 export async function POST(req: Request) {
   try {
@@ -39,7 +39,7 @@ Format output strictly as:
 }`;
 
     const { text } = await generateText({
-      model: groq('llama-3.1-8b-instant'),
+      model: groq('openai/gpt-oss-20b'),
       system,
       prompt,
     });
@@ -49,18 +49,20 @@ Format output strictly as:
       // Safely extract the JSON block out of the text if the model spits out markdown formatting
       const match = text.match(/\{[\s\S]*\}/);
       object = JSON.parse(match ? match[0] : text);
-    } catch(e) {
+    } catch {
       throw new Error("Failed to parse JSON explanation.");
     }
 
     return NextResponse.json({ data: object, error: null });
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("API Explain Error:", error);
+
+    const message = error instanceof Error ? error.message : 'Error generating explanation';
 
     return NextResponse.json({ 
       data: null, 
-      error: { code: 'MODEL_ERROR', message: error.message || 'Error generating explanation' } 
+      error: { code: 'MODEL_ERROR', message }
     }, { status: 500 });
   }
 }
